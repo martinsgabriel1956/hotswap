@@ -843,8 +843,8 @@ async function writeStart(k: string, pane: Pane, isFresh: boolean, prefix = pane
   invoke("pty_write", { id: pane.ptyId, data: cmd + "\r" });
 }
 /** O start de cada lado da worktree que vai subir. Em paralelo, com as portas padrão tomadas, com as portas da worktree
- *  num prefixo "env '…' " montado do parallelEnv de cada lado. */
-async function startEnv(k: string, env: Env) {
+ *  num prefixo "env '…' " montado do parallelEnv de cada lado. `only` (o menu da linha): os outros lados ficam parados à mão. */
+async function startEnv(k: string, env: Env, only: readonly Tab[] = TABS) {
   const [project, id] = k.split("\u0000");
   const wt = findWt(project, id);
   const plan = wt && isParallel(project) ? await planPorts(project, wt) : null;
@@ -852,8 +852,13 @@ async function startEnv(k: string, env: Env) {
   if (plan === "cancel") return headerNote(false, project, tr("Não subiu: portas canceladas"), noteWho(project, id, wt!.label, " · "));
   const def = defaultPorts[project] ?? NO_PORTS;
   const ports = plan && { api: plan.api ?? def.api, front: plan.front ?? def.front };
-  for (const pane of Object.values(env.panes))
+  for (const pane of Object.values(env.panes)) {
+    if (!only.includes(pane.tab)) {
+      halted.add(pane.ptyId);
+      continue;
+    }
     writeStart(k, pane, fresh.has(k), ports ? envPrefix(fill(pane.side.parallelEnv, ports), WINDOWS) : "", ports ? ports[pane.tab] : null);
+  }
   fresh.delete(k);
 }
 
@@ -950,7 +955,7 @@ function haltVerb(all: boolean): "stop" | "start" {
  *  Parado, o botão sobe de novo (o rótulo diz o verbo). A worktree continua a ativa do projeto.
  *  `want`: o atalho tem um verbo só (Ctrl+Shift+X para, Ctrl+Shift+S sobe; com Alt, os dois lados). Um atalho que alternava
  *  fazia o contrário do pensado no reflexo, durante SUBINDO ou com um lado caído; no estado errado ele não faz nada e diz o outro. */
-async function toggleRun(all: boolean, want?: Verb) {
+async function toggleRun(all: boolean, want?: Verb, only?: Tab[]) {
   if (!current) return;
   const { project, wt } = current;
   const k = key(project, wt.id);
@@ -960,7 +965,7 @@ async function toggleRun(all: boolean, want?: Verb) {
   if (stopping.has(project)) return headerNote(false, project, tr("Troca em andamento · Voltar ou Forçar na faixa"));
   if (halting.has(k)) return headerNote(false, project, tr("Parando · espere os processos saírem"));
   // Sem verbo (o clique), o do botão: ele diz o que vai fazer.
-  const asked = (all ? TABS : sideTabs(want ?? haltVerb(all))).filter((t) => env.panes[t]);
+  const asked = (only ?? (all ? TABS : sideTabs(want ?? haltVerb(all)))).filter((t) => env.panes[t]);
   // Reiniciar só mexe nos lados com start: o sem start não reinicia (nem para).
   const tabs = want === "restart" ? asked.filter(t => env.panes[t]!.side.startCommand) : asked;
   const panes = tabs.map((t) => env.panes[t]!);
@@ -1017,7 +1022,7 @@ async function haltTabs(project: string, wt: Worktree, env: Env, tabs: Tab[]) {
  *  faixa). Antes ele só calava depois do `await prevEnv.ready` e anunciava "inativa" no começo e no fim da troca. */
 const quiet = new Map<string, number>();
 
-function activate(project: string, wt: Worktree, created: boolean) {
+function activate(project: string, wt: Worktree, created: boolean, only?: Tab[]) {
   const prev = active[project];
   // Em paralelo, `active` é a última vista do projeto.
   const parallel = isParallel(project);
@@ -1076,7 +1081,7 @@ function activate(project: string, wt: Worktree, created: boolean) {
       // Em paralelo, voltar para uma que já roda só mostra.
       if (env) {
         await env.ready;
-        if (!(parallel && isLive(project, wt))) await startEnv(k, env);
+        if (!(parallel && isLive(project, wt))) await startEnv(k, env, only);
       }
       // Abandonada antes de subir: fecha, em vez de ficar PARADA sem nunca ter rodado.
     } else if (env && created && currentKey() !== k) disposeEnv(k, env);
@@ -1088,7 +1093,7 @@ function activate(project: string, wt: Worktree, created: boolean) {
 }
 
 /** `wt` some quando o config mudou desde que o botão foi montado (findWt na hora do clique): aí não faz nada. */
-async function select(project: string, wt: Worktree | undefined) {
+async function select(project: string, wt: Worktree | undefined, only?: Tab[]) {
   if (!wt) return;
   closeOverlay();
   // A falha que ficou no cabeçalho já foi vista: a próxima troca a tira.
@@ -1098,10 +1103,18 @@ async function select(project: string, wt: Worktree | undefined) {
   recent = [k, ...recent.filter((r) => r !== k)].slice(0, 30);
   save("recent", recent);
   const { env, created } = ensureEnv(project, wt);
-  activate(project, wt, created);
+  activate(project, wt, created, only);
   render(true);
   await env.ready;
   render(true);
+}
+
+/** Subir pelo menu da linha, só os lados dados. A ativa (ou já de pé em paralelo) tem os terminais: abre e sobe ali, como o
+ *  Subir do cabeçalho. Outra entra pela troca, subindo só esses lados. */
+async function startFrom(project: string, wt: Worktree, tabs: Tab[]) {
+  const here = envs.has(key(project, wt.id)) && (active[project] === wt.id || (isParallel(project) && isLive(project, wt)));
+  await select(project, wt, here ? undefined : tabs);
+  if (here) toggleRun(tabs.length > 1, "start", tabs);
 }
 
 // ---------- render ----------
@@ -1624,6 +1637,21 @@ function menuItem(menu: HTMLElement, label: string | HTMLElement, act: () => unk
   );
 }
 
+/** "Subir API", "Subir Front" e "Subir os dois" no menu da linha; só os lados com start. O lado que já roda (ou sobe) fica
+ *  desabilitado, com o motivo; "os dois", com qualquer um deles de pé. */
+function startItems(project: string, wt: Worktree) {
+  const k = key(project, wt.id);
+  const panes = envs.get(k)?.panes ?? {};
+  const ts = TABS.filter((t) => wt[t]?.startCommand);
+  const up = ts.filter((t) => panes[t] && (busy.has(panes[t]!.ptyId) || (starting.has(k) && !halted.has(panes[t]!.ptyId))));
+  const item = (label: string, tabs: Tab[]) => {
+    const on = tabs.filter((t) => up.includes(t));
+    const blocked = on.length ? `${on.map((t) => TAB_LABEL[t]).join(tr(" e "))} ${on.length > 1 ? tr("já estão rodando") : tr("já está rodando")}` : null;
+    return menuItem(rowMenu, label, () => startFrom(project, wt, tabs), { blocked });
+  };
+  return [...ts.map((t) => item(tr("Subir {0}", TAB_LABEL[t]), [t])), ...(ts.length > 1 ? [item(tr("Subir os dois"), ts)] : [])];
+}
+
 function openRowMenu(project: string, wt: Worktree, x: number, y: number) {
   rowMenuFor = { project, wt };
   const state = lineState(project, wt);
@@ -1636,6 +1664,7 @@ function openRowMenu(project: string, wt: Worktree, x: number, y: number) {
     ...(isCurrent ? [] : [menuItem(rowMenu, tr("Abrir"), () => select(project, wt), { keys: "Enter" })]),
     menuItem(rowMenu, tr("Abrir no editor"), () => openInEditor(target), { title: wt[editorSide(wt)]!.path, keys: isCurrent ? "Ctrl+Shift+O" : undefined }),
     menuItem(rowMenu, tr("Ver PR"), () => viewPr(target), { title: `gh pr view ${tabBranch(wt)} --web` }),
+    ...startItems(project, wt),
     pullItem(project, wt, rowMenu),
     menuItem(rowMenu, tr("Editar…"), () => openEditDialog(project, wt), { blocked: blocked(tr("editar")) }),
     menuItem(rowMenu, tr("Remover…"), () => openRemoveDialog(project, wt), { blocked: blocked(tr("remover")) }),
