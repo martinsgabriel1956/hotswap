@@ -707,7 +707,8 @@ function branchText(branch: string) {
 
 // ---------- terminais ----------
 
-async function createPane(t: Tab, side: Side, parent: HTMLElement, project: string): Promise<Pane> {
+async function createPane(t: Tab, side: Side, env: Env): Promise<Pane> {
+  const { root: parent, project } = env;
   const paneEl = el("div", { className: "pane off", role: "tabpanel" });
   paneEl.setAttribute("aria-labelledby", `tab-${t}`);
   parent.append(paneEl);
@@ -752,10 +753,12 @@ async function createPane(t: Tab, side: Side, parent: HTMLElement, project: stri
     // ponytail: sequência ANSI partida entre dois pedaços escapa do filtro; só atrasa a leitura do endereço
     const text = tail + dec.decode(bytes, { stream: true }).replace(ANSI, "");
     tail = text.slice(-80);
-    const port = [...text.matchAll(PORT_RE)].pop()?.[1];
+    // A porta do outro lado não é deste servidor: o Front loga as chamadas que faz à API ("http://localhost:8001/…").
+    const other = env.panes[t === "api" ? "front" : "api"];
+    const port = [...text.matchAll(PORT_RE)].map((m) => Number(m[1])).filter((n) => n !== other?.port && n !== other?.assigned).pop();
     if (port) {
       pane.url = `localhost:${port}`;
-      pane.port = Number(port);
+      pane.port = port;
       // Lida num start sem prefixo: é a porta padrão do lado, a que o modo paralelo desvia quando está tomada.
       if (pane.assigned === null) learnDefault(project, t, pane.port);
       render();
@@ -810,7 +813,7 @@ function ensureEnv(project: string, wt: Worktree): { env: Env; created: boolean 
   env.ready = (async () => {
     for (const t of TABS) {
       const side = wt[t];
-      if (side) env.panes[t] = await createPane(t, side, root, project);
+      if (side) env.panes[t] = await createPane(t, side, env);
     }
   })();
   envs.set(k, env);
