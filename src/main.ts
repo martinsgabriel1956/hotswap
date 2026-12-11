@@ -958,9 +958,9 @@ function haltVerb(all: boolean): "stop" | "start" {
  *  Parado, o botão sobe de novo (o rótulo diz o verbo). A worktree continua a ativa do projeto.
  *  `want`: o atalho tem um verbo só (Ctrl+Shift+X para, Ctrl+Shift+S sobe; com Alt, os dois lados). Um atalho que alternava
  *  fazia o contrário do pensado no reflexo, durante SUBINDO ou com um lado caído; no estado errado ele não faz nada e diz o outro. */
-async function toggleRun(all: boolean, want?: Verb, only?: Tab[]) {
-  if (!current) return;
-  const { project, wt } = current;
+async function toggleRun(all: boolean, want?: Verb, only?: Tab[], target = current) {
+  if (!target) return;
+  const { project, wt } = target;
   const k = key(project, wt.id);
   const env = envs.get(k);
   if (!env) return;
@@ -1640,19 +1640,20 @@ function menuItem(menu: HTMLElement, label: string | HTMLElement, act: () => unk
   );
 }
 
-/** "Subir API", "Subir Front" e "Subir os dois" no menu da linha; só os lados com start. O lado que já roda (ou sobe) fica
- *  desabilitado, com o motivo; "os dois", com qualquer um deles de pé. */
-function startItems(project: string, wt: Worktree) {
+/** Subir ou parar API, Front e os dois no menu da linha. Cada item vira Parar com o lado de pé (rodando ou subindo);
+ *  "os dois" para os que estão de pé, ou sobe os dois com nada de pé. Só os lados com start ou que rodam algo. */
+function runItems(project: string, wt: Worktree) {
   const k = key(project, wt.id);
   const panes = envs.get(k)?.panes ?? {};
-  const ts = TABS.filter((t) => wt[t]?.startCommand);
-  const up = ts.filter((t) => panes[t] && (busy.has(panes[t]!.ptyId) || (starting.has(k) && !halted.has(panes[t]!.ptyId))));
-  const item = (label: string, tabs: Tab[]) => {
-    const on = tabs.filter((t) => up.includes(t));
-    const blocked = on.length ? `${on.map((t) => TAB_LABEL[t]).join(tr(" e "))} ${on.length > 1 ? tr("já estão rodando") : tr("já está rodando")}` : null;
-    return menuItem(rowMenu, label, () => startFrom(project, wt, tabs), { blocked });
+  const isUp = (t: Tab) => !!panes[t] && (busy.has(panes[t]!.ptyId) || (starting.has(k) && !halted.has(panes[t]!.ptyId)));
+  const ts = TABS.filter((t) => wt[t]?.startCommand || isUp(t));
+  const item = (tabs: Tab[], name: string) => {
+    const up = tabs.filter(isUp);
+    return up.length
+      ? menuItem(rowMenu, tr("Parar {0}", name), () => toggleRun(tabs.length > 1, "stop", up, { project, wt }))
+      : menuItem(rowMenu, tr("Subir {0}", name), () => startFrom(project, wt, tabs));
   };
-  return [...ts.map((t) => item(tr("Subir {0}", TAB_LABEL[t]), [t])), ...(ts.length > 1 ? [item(tr("Subir os dois"), ts)] : [])];
+  return [...ts.map((t) => item([t], TAB_LABEL[t])), ...(ts.length > 1 ? [item(ts, tr("os dois"))] : [])];
 }
 
 function openRowMenu(project: string, wt: Worktree, x: number, y: number) {
@@ -1667,7 +1668,7 @@ function openRowMenu(project: string, wt: Worktree, x: number, y: number) {
     ...(isCurrent ? [] : [menuItem(rowMenu, tr("Abrir"), () => select(project, wt), { keys: "Enter" })]),
     menuItem(rowMenu, tr("Abrir no editor"), () => openInEditor(target), { title: wt[editorSide(wt)]!.path, keys: isCurrent ? "Ctrl+Shift+O" : undefined }),
     menuItem(rowMenu, tr("Ver PR"), () => viewPr(target), { title: `gh pr view ${tabBranch(wt)} --web` }),
-    ...startItems(project, wt),
+    ...runItems(project, wt),
     pullItem(project, wt, rowMenu),
     menuItem(rowMenu, tr("Editar…"), () => openEditDialog(project, wt), { blocked: blocked(tr("editar")) }),
     menuItem(rowMenu, tr("Remover…"), () => openRemoveDialog(project, wt), { blocked: blocked(tr("remover")) }),
@@ -1696,13 +1697,18 @@ board.addEventListener("contextmenu", (e) => {
 
 // Fechado (Esc, clique fora ou um item), o foco que estava no menu volta para a linha, se ela ainda existe.
 rowMenu.addEventListener("toggle", (e) => {
-  if ((e as ToggleEvent).newState !== "closed" || !rowMenuFor) return;
+  // Fechou e reabriu em outra linha antes do evento: ele é da que fechou e a nova continua com o foco.
+  if ((e as ToggleEvent).newState !== "closed" || !rowMenuFor || rowMenu.matches(":popover-open")) return;
   const k = key(rowMenuFor.project, rowMenuFor.wt.id);
   rowMenuFor = null;
   if (document.activeElement === document.body || rowMenu.contains(document.activeElement)) byKey(k)?.focus();
 });
 
-rowMenu.addEventListener("keydown", menuArrows);
+rowMenu.addEventListener("keydown", (e) => (e.key === "Escape" ? rowMenu.hidePopover() : menuArrows(e)));
+// Manual e não auto: no Linux o contextmenu sai no aperto do botão direito, e o light dismiss do auto fechava o menu no
+// soltar quando o cursor caía fora dele (o canto arredondado fica sob o cursor). Fecha no aperto fora dele, e um botão
+// direito em outra linha fecha este e abre o dela.
+document.addEventListener("pointerdown", (e) => rowMenu.matches(":popover-open") && !rowMenu.contains(e.target as Node) && rowMenu.hidePopover(), true);
 
 const TRASH_ICON = "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v3.5M9 7v3.5";
 const PARALLEL_ICON = "M5.5 2.5h8v7h-8ZM5.5 6.5H2.5v7H11V9.5";
